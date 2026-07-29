@@ -1813,6 +1813,7 @@ function renderTill(){
       </div>
       <div style="font-size:12.5px;color:var(--ink-soft);margin-bottom:15px;">رصيد أول اليوم: نقدي ${fmt(openingBals.cash)} ج، محفظة ${fmt(openingBals.wallet)} ج — بيترحّل تلقائي من قفل اليوم اللي قبله</div>
       ${!dayTx.length ? `<div class="empty">مفيش حركات في يوم ${toArabicDigits(currentTillDate)}</div>` : `
+      <div class="table-scroll">
       <table>
         <thead><tr><th>الوقت</th><th>النوع</th><th>المصدر</th><th>البيان</th><th>القيمة</th><th></th></tr></thead>
         <tbody>
@@ -1831,6 +1832,7 @@ function renderTill(){
           }).join('')}
         </tbody>
       </table>
+      </div>
       `}
     </div>
   `;
