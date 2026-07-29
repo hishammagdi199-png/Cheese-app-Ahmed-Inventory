@@ -937,7 +937,7 @@ async function deleteTillTransactionEntry(id) {
 function exportWarehouse(warehouse) {
     const isRaw = warehouse === 'raw';
     const title = isRaw ? 'مخزن الخامات' : 'غرفة التبريد';
-    const items = inventory.filter(i => (productById(i.product_id) ? i.warehouse || 'cold' : '') === warehouse);
+    const items = inventory.filter(i => (productById(i.product_id)?.warehouse || 'cold') === warehouse);
     if (!items.length) { showToast(`لا يوجد بيانات في ${title} لتصديرها`); return; }
     const rows = items.map(i => ({
         'الصنف': i.product_name,
