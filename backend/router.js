@@ -44,6 +44,10 @@ async function route(method, segments, body) {
                 await db.deleteProduct(segments[1]);
                 return { status: 200, body: { ok: true } };
             }
+            if (method === 'POST' && segments.length === 2 && segments[1] === 'reorder') {
+                const products = await db.reorderProducts((body && body.ids) || []);
+                return { status: 200, body: { products } };
+            }
         }
 
         // INVENTORY

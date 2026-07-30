@@ -348,6 +348,27 @@ td {
     color: var(--debit);
 }
 
+.drag-cell {
+    white-space: nowrap;
+    display: flex;
+    align-items: center;
+    gap: 4px;
+}
+.drag-handle {
+    cursor: grab;
+    font-size: 18px;
+    color: var(--ink-soft);
+    padding: 0 4px;
+    user-select: none;
+}
+#productsSortableBody tr[draggable="true"] {
+    cursor: default;
+}
+#productsSortableBody tr.dragging {
+    opacity: 0.4;
+    background: var(--line);
+}
+
 .toast {
     position: fixed;
     bottom: 20px;

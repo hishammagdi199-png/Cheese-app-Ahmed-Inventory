@@ -72,10 +72,18 @@ function toEnglishDigits(input) {
         .replace(/[٠-٩]/g, d => String(AR_DIGITS.indexOf(d)))
         .replace(/[۰-۹]/g, d => String(FA_DIGITS.indexOf(d)));
 }
-// parseFloat بيفهم أرقام عربي أو إنجليزي مكتوبة في أي حقل
+// parseFloat بيفهم أرقام عربي أو إنجليزي مكتوبة في أي حقل، وبيفهم الفاصلة العشرية
+// سواء كانت نقطة (.) أو فاصلة (,) أو الفاصلة العشرية العربية (٫) — لأن كيبورد الموبايل
+// أحيانًا بيكتب فاصلة بدل النقطة لما تدوس على زرار الأرقام العشرية، فكانت الكمية بتترحّل لعدد صحيح غلط.
 function parseArNum(v) {
     if (v === null || v === undefined || v === '') return NaN;
-    return parseFloat(toEnglishDigits(v));
+    let s = toEnglishDigits(v).trim();
+    s = s.replace(/[،٫]/g, '.').replace(/,/g, '.');
+    const parts = s.split('.');
+    if (parts.length > 2) {
+        s = parts.slice(0, -1).join('') + '.' + parts[parts.length - 1];
+    }
+    return parseFloat(s);
 }
 // تنسيق رقم للعرض: فواصل آلاف + خانتين عشريتين لو موجودة + أرقام عربية
 function fmt(n) {
@@ -346,6 +354,102 @@ async function deleteProduct(id) {
         state.products = state.products.filter(p => p.id !== id);
         render();
     } catch (e) {}
+}
+
+/* ---------- ترتيب الأصناف (سحب وإفلات + أسهم لأعلى/أسفل) ---------- */
+let _dragProductId = null;
+
+function _productListIdsForWarehouse(wh) {
+    return state.products.filter(p => (p.warehouse || 'cold') === wh).map(p => p.id);
+}
+
+async function saveProductOrder(wh) {
+    const ids = _productListIdsForWarehouse(wh);
+    // رتّب المصفوفة الكاملة محليًا فورًا (استجابة لحظية) قبل ما نرسلها للسيرفر
+    const order = {};
+    ids.forEach((id, i) => { order[id] = i; });
+    state.products.sort((a, b) => {
+        const wa = (a.warehouse || 'cold'), wb = (b.warehouse || 'cold');
+        if (wa === wh && wb === wh) return order[a.id] - order[b.id];
+        return 0;
+    });
+    render();
+    try {
+        await apiFetch('products/reorder', 'POST', { ids });
+    } catch (e) {
+        showToast('تعذر حفظ الترتيب، حاول تاني');
+    }
+}
+
+function moveProduct(id, direction) {
+    const wh = productsManagerWarehouse;
+    const ids = _productListIdsForWarehouse(wh);
+    const idx = ids.indexOf(id);
+    const newIdx = idx + direction;
+    if (idx === -1 || newIdx < 0 || newIdx >= ids.length) return;
+    [ids[idx], ids[newIdx]] = [ids[newIdx], ids[idx]];
+    _applyProductOrderIds(wh, ids);
+    saveProductOrder(wh);
+}
+
+function _applyProductOrderIds(wh, orderedIds) {
+    const orderIndex = {};
+    orderedIds.forEach((id, i) => { orderIndex[id] = i; });
+    const others = state.products.filter(p => (p.warehouse || 'cold') !== wh);
+    const whProducts = state.products.filter(p => (p.warehouse || 'cold') === wh);
+    whProducts.sort((a, b) => orderIndex[a.id] - orderIndex[b.id]);
+    // رجّع نفس ترتيب الظهور الأصلي: أصناف المخزن ده بترتيبها الجديد بمكان أول صنف كان فيه
+    const merged = [];
+    let whPtr = 0;
+    let inserted = false;
+    for (const p of state.products) {
+        if ((p.warehouse || 'cold') === wh) {
+            if (!inserted) {
+                merged.push(...whProducts);
+                inserted = true;
+            }
+        } else {
+            merged.push(p);
+        }
+    }
+    if (!inserted) merged.push(...whProducts);
+    state.products = merged;
+}
+
+function productDragStart(ev) {
+    const tr = ev.currentTarget;
+    _dragProductId = tr.getAttribute('data-product-id');
+    ev.dataTransfer.effectAllowed = 'move';
+    try { ev.dataTransfer.setData('text/plain', _dragProductId); } catch (_) {}
+    tr.classList.add('dragging');
+}
+
+function productDragOver(ev) {
+    ev.preventDefault();
+    const tbody = document.getElementById('productsSortableBody');
+    if (!tbody) return;
+    const tr = ev.currentTarget;
+    const rect = tr.getBoundingClientRect();
+    const after = (ev.clientY - rect.top) > (rect.height / 2);
+    const draggingEl = tbody.querySelector('.dragging');
+    if (!draggingEl || draggingEl === tr) return;
+    if (after) tr.after(draggingEl);
+    else tr.before(draggingEl);
+}
+
+function productDrop(ev) {
+    ev.preventDefault();
+}
+
+function productDragEnd() {
+    const tbody = document.getElementById('productsSortableBody');
+    if (!tbody) { _dragProductId = null; return; }
+    const newIds = Array.from(tbody.querySelectorAll('tr[data-product-id]')).map(tr => tr.getAttribute('data-product-id'));
+    document.querySelectorAll('.dragging').forEach(el => el.classList.remove('dragging'));
+    _dragProductId = null;
+    if (!newIds.length) return;
+    _applyProductOrderIds(productsManagerWarehouse, newIds);
+    saveProductOrder(productsManagerWarehouse);
 }
 
 /* ---------- inventory ---------- */
@@ -1354,6 +1458,7 @@ function renderProductsManager(warehouse){
                 <table class="inventory-table">
                     <thead>
                         <tr>
+                            <th style="width:70px;">الترتيب</th>
                             <th>${isRaw?'اسم الخامة':'اسم الصنف'}</th>
                             <th>التصنيف</th>
                             <th>الوحدة</th>
@@ -1361,9 +1466,18 @@ function renderProductsManager(warehouse){
                             <th></th>
                         </tr>
                     </thead>
-                    <tbody>
-                        ${list.map(p => `
-                            <tr>
+                    <tbody id="productsSortableBody">
+                        ${list.map((p, idx) => `
+                            <tr draggable="true" data-product-id="${p.id}"
+                                ondragstart="productDragStart(event)"
+                                ondragover="productDragOver(event)"
+                                ondrop="productDrop(event)"
+                                ondragend="productDragEnd(event)">
+                                <td class="drag-cell">
+                                    <span class="drag-handle" title="اسحب لتغيير الترتيب">⠿</span>
+                                    <button class="btn btn-ghost btn-sm" onclick="moveProduct('${p.id}',-1)" ${idx===0?'disabled':''} title="حرك لأعلى">▲</button>
+                                    <button class="btn btn-ghost btn-sm" onclick="moveProduct('${p.id}',1)" ${idx===list.length-1?'disabled':''} title="حرك لأسفل">▼</button>
+                                </td>
                                 <td><input id="product-name-${p.id}" type="text" class="tbl-input" placeholder="${isRaw?'اسم الخامة الجديدة...':'اسم الصنف الجديد...'}" value="${esc(p.name)}" onchange="updateProduct('${p.id}','name',this.value)"></td>
                                 <td><input type="text" class="tbl-input" placeholder="مثال: جبن" value="${esc(p.category)}" onchange="updateProduct('${p.id}','category',this.value)"></td>
                                 <td><input type="text" class="tbl-input" placeholder="مثال: كيلو" value="${esc(p.unit)}" onchange="updateProduct('${p.id}','unit',this.value)"></td>

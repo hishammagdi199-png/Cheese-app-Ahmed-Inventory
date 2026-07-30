@@ -25,7 +25,12 @@ function getPool() {
     return pool;
 }
 
+let _schemaEnsured = false;
 async function ensureSchema() {
+    // مكانتش محتاجة تتنفذ في كل ريكوست؛ الجدول بيتعمل مرة واحدة بس لكل نسخة سيرفر شغالة (cold start)،
+    // وده كان بيسبب بطء ملحوظ خصوصًا في غرفة التبريد ومخزن الخامات لأن كل طلب كان بينفذ كل جمل
+    // CREATE TABLE / ALTER TABLE دي قبل ما يجيب أي بيانات.
+    if (_schemaEnsured) return;
     const p = getPool();
     await p.query(`
     CREATE TABLE IF NOT EXISTS products (
@@ -38,6 +43,7 @@ async function ensureSchema() {
       created_at  TIMESTAMP NOT NULL DEFAULT NOW()
     );
     ALTER TABLE products ADD COLUMN IF NOT EXISTS warehouse TEXT NOT NULL DEFAULT 'cold';
+    ALTER TABLE products ADD COLUMN IF NOT EXISTS sort_order INTEGER;
     CREATE TABLE IF NOT EXISTS inventory_daily (
       id             TEXT PRIMARY KEY,
       product_id     TEXT NOT NULL REFERENCES products(id) ON DELETE CASCADE,
@@ -163,6 +169,16 @@ async function ensureSchema() {
     CREATE INDEX IF NOT EXISTS idx_dispatch_records_date      ON dispatch_records(dispatch_date);
     CREATE INDEX IF NOT EXISTS idx_dispatch_items_dispatch_id ON dispatch_items(dispatch_id);
   `);
+    // لأي صنف قديم لسه من غير ترتيب مخصص، اديله ترتيب افتراضي حسب تاريخ الإضافة (مرة واحدة بس)
+    await p.query(`
+    WITH ranked AS (
+      SELECT id, ROW_NUMBER() OVER (PARTITION BY warehouse ORDER BY created_at ASC) AS rn
+      FROM products WHERE sort_order IS NULL
+    )
+    UPDATE products SET sort_order = ranked.rn * 10
+    FROM ranked WHERE products.id = ranked.id;
+  `);
+    _schemaEnsured = true;
 }
 
 const numOr0 = (v) => (v === null || v === undefined || v === '' || isNaN(parseFloat(v)) ? 0 : parseFloat(v));
@@ -179,7 +195,7 @@ async function login(username, password) {
 /* ---------------- products ---------------- */
 async function listProducts() {
     await ensureSchema();
-    const r = await getPool().query('SELECT * FROM products ORDER BY created_at ASC');
+    const r = await getPool().query('SELECT * FROM products ORDER BY sort_order ASC NULLS LAST, created_at ASC');
     return r.rows.map(mapProduct);
 }
 async function createProduct({ name, category, unit, status, warehouse }) {
@@ -187,10 +203,32 @@ async function createProduct({ name, category, unit, status, warehouse }) {
     const id = randomUUID();
     const n = (name !== undefined && name !== null) ? name.trim() : 'صنف جديد';
     const wh = warehouse === 'raw' ? 'raw' : 'cold';
+    const maxR = await getPool().query('SELECT COALESCE(MAX(sort_order),0) AS m FROM products WHERE warehouse=$1', [wh]);
+    const nextOrder = numOr0(maxR.rows[0].m) + 10;
     const r = await getPool().query(
-        'INSERT INTO products (id, name, category, unit, status, warehouse) VALUES ($1,$2,$3,$4,$5,$6) RETURNING *', [id, n, category || '', unit || '', status || 'Active', wh]
+        'INSERT INTO products (id, name, category, unit, status, warehouse, sort_order) VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *', [id, n, category || '', unit || '', status || 'Active', wh, nextOrder]
     );
     return mapProduct(r.rows[0]);
+}
+// إعادة ترتيب الأصناف: بياخد مصفوفة IDs بالترتيب الجديد المطلوب وبيسجله في العمود sort_order
+async function reorderProducts(orderedIds) {
+    await ensureSchema();
+    if (!Array.isArray(orderedIds) || !orderedIds.length) return [];
+    const p = getPool();
+    const client = await p.connect();
+    try {
+        await client.query('BEGIN');
+        for (let idx = 0; idx < orderedIds.length; idx++) {
+            await client.query('UPDATE products SET sort_order=$1 WHERE id=$2', [(idx + 1) * 10, orderedIds[idx]]);
+        }
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+    } finally {
+        client.release();
+    }
+    return listProducts();
 }
 async function updateProduct(id, fields) {
     await ensureSchema();
@@ -239,43 +277,64 @@ function getPreviousDayOpeningQty(previousRow) {
 
 async function getInventory(date) {
     await ensureSchema();
+    const p = getPool();
     const targetDate = date || new Date().toISOString().split('T')[0];
+    const yesterday = new Date(targetDate);
+    yesterday.setDate(yesterday.getDate() - 1);
+    const yDate = yesterday.toISOString().split('T')[0];
 
-    // 1. Ensure all products have an entry for today
-    const products = await listProducts();
-    for (const p of products) {
-        const existing = await getPool().query('SELECT * FROM inventory_daily WHERE product_id=$1 AND inventory_date=$2', [p.id, targetDate]);
-        if (existing.rows.length === 0) {
-            const yesterday = new Date(targetDate);
-            yesterday.setDate(yesterday.getDate() - 1);
-            const yDate = yesterday.toISOString().split('T')[0];
-            const yRes = await getPool().query('SELECT remaining_qty, actual_qty FROM inventory_daily WHERE product_id=$1 AND inventory_date=$2', [p.id, yDate]);
-            const openingQty = getPreviousDayOpeningQty(yRes.rows[0]);
+    // بدل ما كنا بنعمل لكل صنف 2-3 استعلامات لوحده بالتتابع (بطء شديد لما عدد الأصناف يكبر)،
+    // بنجيب كل حاجة محتاجينها بـ 3 استعلامات إجمالاً بس، وبعدين نحسب في الميموري.
+    const [products, todayRowsR, yRowsR] = await Promise.all([
+        listProducts(),
+        p.query('SELECT * FROM inventory_daily WHERE inventory_date=$1', [targetDate]),
+        p.query('SELECT product_id, remaining_qty, actual_qty FROM inventory_daily WHERE inventory_date=$1', [yDate]),
+    ]);
 
-            await getPool().query(
-                'INSERT INTO inventory_daily (id, product_id, inventory_date, opening_qty, total_qty, remaining_qty) VALUES ($1,$2,$3,$4,$4,$4)', [randomUUID(), p.id, targetDate, openingQty]
-            );
+    const todayByProduct = {};
+    for (const row of todayRowsR.rows) todayByProduct[row.product_id] = row;
+    const yByProduct = {};
+    for (const row of yRowsR.rows) yByProduct[row.product_id] = row;
+
+    const toInsert = [];
+    const toUpdate = [];
+    for (const prod of products) {
+        const openingQty = getPreviousDayOpeningQty(yByProduct[prod.id]);
+        const row = todayByProduct[prod.id];
+        if (!row) {
+            toInsert.push({ id: randomUUID(), productId: prod.id, openingQty });
         } else {
-            const row = existing.rows[0];
-            const yesterday = new Date(targetDate);
-            yesterday.setDate(yesterday.getDate() - 1);
-            const yDate = yesterday.toISOString().split('T')[0];
-            const yRes = await getPool().query('SELECT remaining_qty, actual_qty FROM inventory_daily WHERE product_id=$1 AND inventory_date=$2', [p.id, yDate]);
-            const openingQty = getPreviousDayOpeningQty(yRes.rows[0]);
             const received = numOr0(row.received_qty);
             const issued = numOr0(row.issued_qty);
             const total = openingQty + received;
             const remaining = total - issued;
             const currentOpening = numOr0(row.opening_qty);
             if (currentOpening !== openingQty || numOr0(row.total_qty) !== total || numOr0(row.remaining_qty) !== remaining) {
-                await getPool().query(
-                    'UPDATE inventory_daily SET opening_qty=$1, total_qty=$2, remaining_qty=$3 WHERE id=$4', [openingQty, total, remaining, row.id]
-                );
+                toUpdate.push({ id: row.id, openingQty, total, remaining });
             }
         }
     }
 
-    const res = await getPool().query(`
+    if (toInsert.length) {
+        const values = [];
+        const params = [];
+        toInsert.forEach((r, idx) => {
+            const base = idx * 4;
+            values.push(`($${base + 1},$${base + 2},$${base + 3},$${base + 4},$${base + 4},$${base + 4})`);
+            params.push(r.id, r.productId, targetDate, r.openingQty);
+        });
+        await p.query(
+            `INSERT INTO inventory_daily (id, product_id, inventory_date, opening_qty, total_qty, remaining_qty) VALUES ${values.join(',')}`,
+            params
+        );
+    }
+    if (toUpdate.length) {
+        await Promise.all(toUpdate.map((r) =>
+            p.query('UPDATE inventory_daily SET opening_qty=$1, total_qty=$2, remaining_qty=$3 WHERE id=$4', [r.openingQty, r.total, r.remaining, r.id])
+        ));
+    }
+
+    const res = await p.query(`
         SELECT i.*, p.name as product_name 
         FROM inventory_daily i 
         JOIN products p ON i.product_id = p.id 
@@ -1140,7 +1199,7 @@ async function getFullState() {
     await ensureSchema();
     const p = getPool();
     const [productsR, clientsR, invoicesR, itemsR, paymentsR, batches, workers, till, dispatchRecords] = await Promise.all([
-        p.query('SELECT * FROM products ORDER BY created_at ASC'),
+        p.query('SELECT * FROM products ORDER BY sort_order ASC NULLS LAST, created_at ASC'),
         p.query('SELECT * FROM clients ORDER BY created_at ASC'),
         p.query('SELECT * FROM invoices ORDER BY date ASC'),
         p.query('SELECT * FROM invoice_items'),
@@ -1213,6 +1272,7 @@ module.exports = {
     createProduct,
     updateProduct,
     deleteProduct,
+    reorderProducts,
     getInventory,
     updateInventory,
     createClient,
