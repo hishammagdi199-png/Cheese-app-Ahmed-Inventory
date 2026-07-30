@@ -339,6 +339,7 @@ async function getInventory(date) {
         FROM inventory_daily i 
         JOIN products p ON i.product_id = p.id 
         WHERE i.inventory_date = $1
+        ORDER BY p.sort_order ASC NULLS LAST, p.created_at ASC
     `, [targetDate]);
     return res.rows.map((row) => ({
         ...row,

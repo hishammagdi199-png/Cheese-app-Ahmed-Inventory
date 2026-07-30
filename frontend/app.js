@@ -1357,8 +1357,12 @@ function renderWarehousePage(warehouse){
   const area = document.getElementById('mainArea');
   const isRaw = warehouse === 'raw';
   const title = isRaw ? 'مخزن الخامات' : 'غرفة التبريد';
-  const items = inventory.filter(i => (productById(i.product_id)?.warehouse||'cold') === warehouse);
   const products = isRaw ? rawProducts() : coldProducts();
+  const productOrderIndex = {};
+  products.forEach((p, i) => { productOrderIndex[p.id] = i; });
+  const items = inventory
+    .filter(i => (productById(i.product_id)?.warehouse||'cold') === warehouse)
+    .sort((a, b) => (productOrderIndex[a.product_id] ?? 999999) - (productOrderIndex[b.product_id] ?? 999999));
   const totalStock = items.reduce((s,i)=>s+parseFloat(i.remaining_qty), 0);
   const totalReceived = items.reduce((s,i)=>s+parseFloat(i.received_qty), 0);
   const totalIssued = items.reduce((s,i)=>s+parseFloat(i.issued_qty), 0);
