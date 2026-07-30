@@ -260,24 +260,24 @@ function matchProductInContent(content) {
 }
 
 function extractQuantityForProduct(content, product) {
-    const numbers = content.match(/\d+(?:\.\d+)?/g) || [];
-    const productNumbers = (toEnglishDigits(product.name).match(/\d+(?:\.\d+)?/g) || []).slice();
+    const numbers = content.match(/\d+(?:[.,٫]\d+)?/g) || [];
+    const productNumbers = (toEnglishDigits(product.name).match(/\d+(?:[.,٫]\d+)?/g) || []).slice();
     for (const n of numbers) {
         const idx = productNumbers.indexOf(n);
         if (idx !== -1) { productNumbers.splice(idx, 1); continue; }
-        return parseFloat(n);
+        return parseArNum(n);
     }
     return 1;
 }
 
 function extractQuantityFallback(content) {
-    const re = /\d+/g;
+    const re = /\d+(?:[.,٫]\d+)?/g;
     let m;
     while ((m = re.exec(content))) {
         const end = m.index + m[0].length;
         const nextChar = content[end] || '';
         if (/[كجغ]/.test(nextChar)) continue;
-        return parseInt(m[0], 10);
+        return parseArNum(m[0]);
     }
     return 1;
 }
@@ -291,8 +291,8 @@ function parseMessages(text) {
         let content = stripWhatsappPrefix(raw).trim();
         if (!content || /<Media omitted>|omitted/i.test(content)) continue;
         if (paymentKeywords.test(content) && /\d/.test(content)) {
-            const numMatch = content.match(/(\d+(?:\.\d+)?)/);
-            const amount = numMatch ? parseFloat(numMatch[1]) : 0;
+            const numMatch = content.match(/(\d+(?:[.,٫]\d+)?)/);
+            const amount = numMatch ? parseArNum(numMatch[1]) : 0;
             out.push({ id: newId(), type: 'payment', amount, note: content, productId: null, quantity: null, unitPrice: 0 });
             continue;
         }
