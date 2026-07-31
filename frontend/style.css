@@ -313,6 +313,15 @@ td {
     margin-bottom: 10px;
 }
 
+.row-actions {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 10px;
+    flex-wrap: wrap;
+    gap: 10px;
+}
+
 .tag {
     padding: 3px 10px;
     border-radius: 20px;

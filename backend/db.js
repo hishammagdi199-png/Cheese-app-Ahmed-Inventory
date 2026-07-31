@@ -98,6 +98,40 @@ async function ensureSchema() {
     CREATE INDEX IF NOT EXISTS idx_invoice_items_invoice_id ON invoice_items(invoice_id);
     CREATE INDEX IF NOT EXISTS idx_invoice_items_product_id ON invoice_items(product_id);
     CREATE INDEX IF NOT EXISTS idx_payments_client_id       ON payments(client_id);
+    CREATE TABLE IF NOT EXISTS suppliers (
+      id          TEXT PRIMARY KEY,
+      name        TEXT NOT NULL,
+      phone       TEXT,
+      created_at  TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS supplier_invoices (
+      id           TEXT PRIMARY KEY,
+      supplier_id  TEXT NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+      date         TIMESTAMP NOT NULL DEFAULT NOW(),
+      total        NUMERIC(12,2) NOT NULL DEFAULT 0,
+      notes        TEXT,
+      created_at   TIMESTAMP NOT NULL DEFAULT NOW()
+    );
+    CREATE TABLE IF NOT EXISTS supplier_invoice_items (
+      id            TEXT PRIMARY KEY,
+      invoice_id    TEXT NOT NULL REFERENCES supplier_invoices(id) ON DELETE CASCADE,
+      product_id    TEXT REFERENCES products(id) ON DELETE SET NULL,
+      product_name  TEXT NOT NULL,
+      quantity      NUMERIC(12,2) NOT NULL DEFAULT 1,
+      unit_price    NUMERIC(12,2) NOT NULL DEFAULT 0,
+      subtotal      NUMERIC(12,2) NOT NULL DEFAULT 0
+    );
+    CREATE TABLE IF NOT EXISTS supplier_payments (
+      id           TEXT PRIMARY KEY,
+      supplier_id  TEXT NOT NULL REFERENCES suppliers(id) ON DELETE CASCADE,
+      date         TIMESTAMP NOT NULL DEFAULT NOW(),
+      amount       NUMERIC(12,2) NOT NULL DEFAULT 0,
+      note         TEXT
+    );
+    CREATE INDEX IF NOT EXISTS idx_supplier_invoices_supplier_id ON supplier_invoices(supplier_id);
+    CREATE INDEX IF NOT EXISTS idx_supplier_invoice_items_invoice_id ON supplier_invoice_items(invoice_id);
+    CREATE INDEX IF NOT EXISTS idx_supplier_invoice_items_product_id ON supplier_invoice_items(product_id);
+    CREATE INDEX IF NOT EXISTS idx_supplier_payments_supplier_id ON supplier_payments(supplier_id);
     CREATE TABLE IF NOT EXISTS production_batches (
       id                    TEXT PRIMARY KEY,
       name                  TEXT NOT NULL,
@@ -588,6 +622,180 @@ async function deletePayment(id) {
         await client.query('BEGIN');
         await deleteTillTransactionByRefTx(client, 'client_payment', id);
         await client.query('DELETE FROM payments WHERE id=$1', [id]);
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+
+/* ---------------- الموردين (suppliers) ---------------- */
+// حساب مستقل لكل مورد: فواتير توريد (بتزوّد الوارد في مخزن الخامات تلقائيًا) + دفعات (بنسددها له)
+async function createSupplier({ name, phone }) {
+    await ensureSchema();
+    const id = randomUUID();
+    const n = (name || '').trim();
+    const r = await getPool().query(
+        'INSERT INTO suppliers (id, name, phone) VALUES ($1,$2,$3) RETURNING *', [id, n, phone || '']
+    );
+    return { id: r.rows[0].id, name: r.rows[0].name, phone: r.rows[0].phone || '', invoices: [], payments: [] };
+}
+async function updateSupplier(id, fields) {
+    await ensureSchema();
+    const sets = [];
+    const vals = [];
+    let i = 1;
+    if (fields.name !== undefined) { sets.push(`name=$${i++}`); vals.push(fields.name); }
+    if (fields.phone !== undefined) { sets.push(`phone=$${i++}`); vals.push(fields.phone); }
+    if (!sets.length) {
+        const r = await getPool().query('SELECT * FROM suppliers WHERE id=$1', [id]);
+        return r.rows[0] ? { id: r.rows[0].id, name: r.rows[0].name, phone: r.rows[0].phone || '' } : null;
+    }
+    vals.push(id);
+    const r = await getPool().query(`UPDATE suppliers SET ${sets.join(',')} WHERE id=$${i} RETURNING *`, vals);
+    return r.rows[0] ? { id: r.rows[0].id, name: r.rows[0].name, phone: r.rows[0].phone || '' } : null;
+}
+async function deleteSupplier(id) {
+    await ensureSchema();
+    await getPool().query('DELETE FROM suppliers WHERE id=$1', [id]);
+}
+
+// فاتورة توريد: بتضيف الكميات تلقائيًا لـ"الوارد" في مخزن الخامات في تاريخ الفاتورة
+async function createSupplierInvoice(supplierId, { items, date, notes }) {
+    await ensureSchema();
+    const list = Array.isArray(items) ? items : [];
+    if (!list.length) throw new Error('لا يوجد أصناف للفاتورة');
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        const invoiceId = randomUUID();
+        const now = date ? new Date(date) : new Date();
+        const dateStr = now.toISOString().split('T')[0];
+        let total = 0;
+        const itemRows = [];
+        for (const it of list) {
+            let product = null;
+            if (it.productId) {
+                const pr = await client.query('SELECT * FROM products WHERE id=$1', [it.productId]);
+                product = pr.rows[0];
+            }
+            const quantity = numOr0(it.quantity) || 1;
+            const unitPrice = numOr0(it.unitPrice);
+            const subtotal = Math.round(quantity * unitPrice * 100) / 100;
+            total += subtotal;
+            itemRows.push({
+                id: randomUUID(),
+                productId: product ? product.id : null,
+                productName: product ? product.name : (it.productName || 'خامة غير معروفة'),
+                quantity,
+                unitPrice,
+                subtotal,
+            });
+        }
+        total = Math.round(total * 100) / 100;
+        await client.query(
+            'INSERT INTO supplier_invoices (id, supplier_id, date, total, notes) VALUES ($1,$2,$3,$4,$5)', [invoiceId, supplierId, now, total, notes || null]
+        );
+        for (const it of itemRows) {
+            await client.query(
+                'INSERT INTO supplier_invoice_items (id, invoice_id, product_id, product_name, quantity, unit_price, subtotal) VALUES ($1,$2,$3,$4,$5,$6,$7)', [it.id, invoiceId, it.productId, it.productName, it.quantity, it.unitPrice, it.subtotal]
+            );
+            // إضافة الكمية تلقائيًا للوارد في مخزن الخامات في يوم الفاتورة
+            if (it.productId) {
+                await adjustReceivedQtyTx(client, it.productId, dateStr, it.quantity);
+            }
+        }
+        await client.query('COMMIT');
+        return {
+            id: invoiceId,
+            date: now.toISOString(),
+            total,
+            notes: notes || '',
+            items: itemRows.map((it) => ({
+                productId: it.productId,
+                productName: it.productName,
+                quantity: it.quantity,
+                unitPrice: it.unitPrice,
+                subtotal: it.subtotal,
+            })),
+        };
+    } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+async function deleteSupplierInvoice(id) {
+    await ensureSchema();
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        const invR = await client.query('SELECT * FROM supplier_invoices WHERE id=$1', [id]);
+        if (invR.rows.length) {
+            const invoice = invR.rows[0];
+            const dateStr = new Date(invoice.date).toISOString().split('T')[0];
+            const itemsR = await client.query('SELECT * FROM supplier_invoice_items WHERE invoice_id=$1', [id]);
+            for (const it of itemsR.rows) {
+                if (!it.product_id) continue;
+                // اسحب الكمية اللي اتضافت للوارد وقت إنشاء الفاتورة (لو لسه في سجل مخزون لنفس اليوم)
+                const invR2 = await client.query('SELECT 1 FROM inventory_daily WHERE product_id=$1 AND inventory_date=$2', [it.product_id, dateStr]);
+                if (invR2.rows.length) {
+                    await adjustReceivedQtyTx(client, it.product_id, dateStr, -numOr0(it.quantity));
+                }
+            }
+        }
+        await client.query('DELETE FROM supplier_invoices WHERE id=$1', [id]);
+        await client.query('COMMIT');
+    } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+
+async function createSupplierPayment(supplierId, { amount, note, source }) {
+    await ensureSchema();
+    const id = randomUUID();
+    const amt = numOr0(amount);
+    const now = new Date();
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        await client.query(
+            'INSERT INTO supplier_payments (id, supplier_id, date, amount, note) VALUES ($1,$2,$3,$4,$5)', [id, supplierId, now, amt, note || '']
+        );
+        const sr = await client.query('SELECT name FROM suppliers WHERE id=$1', [supplierId]);
+        const supplierName = sr.rows[0] ? sr.rows[0].name : '';
+        // دفعة لمورد = مصروف من الخزنة
+        const tillTx = await insertTillTransactionTx(client, {
+            type: 'expense',
+            source,
+            amount: amt,
+            date: now,
+            note: `دفعة لمورد: ${supplierName}${note ? ' - ' + note : ''}`,
+            refType: 'supplier_payment',
+            refId: id,
+        });
+        await client.query('COMMIT');
+        return { id, date: now.toISOString(), amount: amt, note: note || '', till: tillTx };
+    } catch (e) {
+        await client.query('ROLLBACK');
+        throw e;
+    } finally {
+        client.release();
+    }
+}
+async function deleteSupplierPayment(id) {
+    await ensureSchema();
+    const client = await getPool().connect();
+    try {
+        await client.query('BEGIN');
+        await deleteTillTransactionByRefTx(client, 'supplier_payment', id);
+        await client.query('DELETE FROM supplier_payments WHERE id=$1', [id]);
         await client.query('COMMIT');
     } catch (e) {
         await client.query('ROLLBACK');
@@ -1199,7 +1407,8 @@ async function listWorkersFull() {
 async function getFullState() {
     await ensureSchema();
     const p = getPool();
-    const [productsR, clientsR, invoicesR, itemsR, paymentsR, batches, workers, till, dispatchRecords] = await Promise.all([
+    const [productsR, clientsR, invoicesR, itemsR, paymentsR, batches, workers, till, dispatchRecords,
+        suppliersR, supplierInvoicesR, supplierItemsR, supplierPaymentsR] = await Promise.all([
         p.query('SELECT * FROM products ORDER BY sort_order ASC NULLS LAST, created_at ASC'),
         p.query('SELECT * FROM clients ORDER BY created_at ASC'),
         p.query('SELECT * FROM invoices ORDER BY date ASC'),
@@ -1209,6 +1418,10 @@ async function getFullState() {
         listWorkersFull(),
         listTillTransactions(),
         listDispatchRecords(),
+        p.query('SELECT * FROM suppliers ORDER BY created_at ASC'),
+        p.query('SELECT * FROM supplier_invoices ORDER BY date ASC'),
+        p.query('SELECT * FROM supplier_invoice_items'),
+        p.query('SELECT * FROM supplier_payments ORDER BY date ASC'),
     ]);
     const itemsByInvoice = {};
     for (const row of itemsR.rows) {
@@ -1250,7 +1463,48 @@ async function getFullState() {
         payments: paymentsByClient[c.id] || [],
     }));
     const products = productsR.rows.map(mapProduct);
-    return { products, clients, productionBatches: batches, workers, till, dispatchRecords };
+
+    const supplierItemsByInvoice = {};
+    for (const row of supplierItemsR.rows) {
+        if (!supplierItemsByInvoice[row.invoice_id]) supplierItemsByInvoice[row.invoice_id] = [];
+        supplierItemsByInvoice[row.invoice_id].push({
+            productId: row.product_id,
+            productName: row.product_name,
+            quantity: numOr0(row.quantity),
+            unitPrice: numOr0(row.unit_price),
+            subtotal: numOr0(row.subtotal),
+        });
+    }
+    const invoicesBySupplier = {};
+    for (const row of supplierInvoicesR.rows) {
+        if (!invoicesBySupplier[row.supplier_id]) invoicesBySupplier[row.supplier_id] = [];
+        invoicesBySupplier[row.supplier_id].push({
+            id: row.id,
+            date: row.date.toISOString(),
+            total: numOr0(row.total),
+            notes: row.notes || '',
+            items: supplierItemsByInvoice[row.id] || [],
+        });
+    }
+    const paymentsBySupplier = {};
+    for (const row of supplierPaymentsR.rows) {
+        if (!paymentsBySupplier[row.supplier_id]) paymentsBySupplier[row.supplier_id] = [];
+        paymentsBySupplier[row.supplier_id].push({
+            id: row.id,
+            date: row.date.toISOString(),
+            amount: numOr0(row.amount),
+            note: row.note || '',
+        });
+    }
+    const suppliers = suppliersR.rows.map((s) => ({
+        id: s.id,
+        name: s.name,
+        phone: s.phone || '',
+        invoices: invoicesBySupplier[s.id] || [],
+        payments: paymentsBySupplier[s.id] || [],
+    }));
+
+    return { products, clients, suppliers, productionBatches: batches, workers, till, dispatchRecords };
 }
 
 /* ---------------- reset ---------------- */
@@ -1283,6 +1537,13 @@ module.exports = {
     deleteInvoice,
     createPayment,
     deletePayment,
+    createSupplier,
+    updateSupplier,
+    deleteSupplier,
+    createSupplierInvoice,
+    deleteSupplierInvoice,
+    createSupplierPayment,
+    deleteSupplierPayment,
     getFullState,
     resetAll,
     createProductionBatch,

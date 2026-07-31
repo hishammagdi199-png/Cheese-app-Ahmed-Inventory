@@ -99,6 +99,42 @@ async function route(method, segments, body) {
             return { status: 200, body: { ok: true } };
         }
 
+        // SUPPLIERS (الموردين)
+        if (segments[0] === 'suppliers') {
+            if (method === 'POST' && segments.length === 1) {
+                const supplier = await db.createSupplier(body || {});
+                return { status: 200, body: { supplier } };
+            }
+            if (method === 'PUT' && segments.length === 2) {
+                const supplier = await db.updateSupplier(segments[1], body || {});
+                return { status: 200, body: { supplier } };
+            }
+            if (method === 'DELETE' && segments.length === 2) {
+                await db.deleteSupplier(segments[1]);
+                return { status: 200, body: { ok: true } };
+            }
+            if (method === 'POST' && segments.length === 3 && segments[2] === 'invoices') {
+                const invoice = await db.createSupplierInvoice(segments[1], body || {});
+                return { status: 200, body: { invoice } };
+            }
+            if (method === 'POST' && segments.length === 3 && segments[2] === 'payments') {
+                const payment = await db.createSupplierPayment(segments[1], body || {});
+                return { status: 200, body: { payment } };
+            }
+        }
+
+        // SUPPLIER INVOICES
+        if (segments[0] === 'supplier-invoices' && method === 'DELETE' && segments.length === 2) {
+            await db.deleteSupplierInvoice(segments[1]);
+            return { status: 200, body: { ok: true } };
+        }
+
+        // SUPPLIER PAYMENTS
+        if (segments[0] === 'supplier-payments' && method === 'DELETE' && segments.length === 2) {
+            await db.deleteSupplierPayment(segments[1]);
+            return { status: 200, body: { ok: true } };
+        }
+
         // PRODUCTION (التصنيع)
         if (segments[0] === 'production') {
             if (method === 'GET' && segments.length === 1) {

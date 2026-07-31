@@ -1,5 +1,5 @@
 const STORAGE_KEY = 'shop-data-v2';
-let state = { products: [], clients: [] };
+let state = { products: [], clients: [], suppliers: [] };
 let inventory = [];
 let productionBatches = [];
 let workers = [];
@@ -7,9 +7,11 @@ let till = [];
 let dispatchRecords = [];
 let view = 'login';
 let currentClientId = null;
+let currentSupplierId = null;
 let currentWorkerId = null;
 let staged = [];
 let draftItems = [];
+let supplierDraftItems = [];
 let productionDraftItems = [];
 let currentDispatchRecordId = null;
 let productsManagerWarehouse = 'cold';
@@ -21,6 +23,7 @@ let currentProductionDate = null;
 let currentDispatchDate = null;
 let inventoryLoading = false;
 let clientHistoryAnchor = null; // بداية نافذة 4 أيام في صفحة العميل
+let supplierHistoryAnchor = null; // بداية نافذة 4 أيام في صفحة المورد
 let workerHistoryAnchor = null; // بداية نافذة 7 أيام في صفحة العامل
 
 if (currentUser) {
@@ -190,14 +193,15 @@ async function loadState() {
     }
     try {
         const json = await apiFetch('state', 'GET');
-        state = json.data && json.data.products ? json.data : { products: [], clients: [] };
+        state = json.data && json.data.products ? json.data : { products: [], clients: [], suppliers: [] };
+        if (!state.suppliers) state.suppliers = [];
         productionBatches = (json.data && json.data.productionBatches) || [];
         workers = (json.data && json.data.workers) || [];
         till = (json.data && json.data.till) || [];
         dispatchRecords = (json.data && json.data.dispatchRecords) || [];
         if (view === 'inventory' || view === 'raw') await loadInventory();
     } catch (e) {
-        state = { products: [], clients: [] };
+        state = { products: [], clients: [], suppliers: [] };
     }
     render();
 }
@@ -236,6 +240,14 @@ function clientBalance(client) {
     const pay = client.payments.reduce((s, p) => s + p.amount, 0);
     return Math.round((inv - pay) * 100) / 100;
 }
+
+// المستحق للمورد = إجمالي فواتير التوريد - إجمالي اللي اتسدد له
+function supplierBalance(supplier) {
+    const inv = (supplier.invoices || []).reduce((s, i) => s + i.total, 0);
+    const pay = (supplier.payments || []).reduce((s, p) => s + p.amount, 0);
+    return Math.round((inv - pay) * 100) / 100;
+}
+function getSupplier(id) { return state.suppliers.find(s => s.id === id); }
 
 /* ---------- parsing ---------- */
 function stripWhatsappPrefix(line) {
@@ -745,6 +757,416 @@ async function deletePayment(id) {
         till = till.filter(t => !(t.refType === 'client_payment' && t.refId === id));
         renderClientView();
     } catch (e) {}
+}
+
+/* ================= الموردين (suppliers) ================= */
+function openSuppliers() {
+    view = 'suppliers';
+    currentSupplierId = null;
+    render();
+}
+function openSupplier(id) {
+    currentSupplierId = id;
+    view = 'supplier';
+    supplierDraftItems = [];
+    supplierHistoryAnchor = addDaysStr(todayStr(), -3);
+    render();
+}
+async function addSupplier() {
+    const input = document.getElementById('newSupplierName');
+    const phoneInput = document.getElementById('newSupplierPhone');
+    const name = input.value.trim();
+    const phone = phoneInput ? phoneInput.value.trim() : '';
+    if (!name) { showToast('اكتب اسم المورد الأول'); return; }
+    try {
+        const json = await apiFetch('suppliers', 'POST', { name, phone });
+        state.suppliers.push(json.supplier);
+        input.value = '';
+        if (phoneInput) phoneInput.value = '';
+        render();
+    } catch (e) {}
+}
+async function renameSupplier(id, value) {
+    const s = getSupplier(id);
+    if (!s) return;
+    const name = value.trim() || s.name;
+    s.name = name;
+    try {
+        await apiFetch('suppliers/' + id, 'PUT', { name });
+    } catch (e) {}
+    renderSupplierView();
+}
+async function updateSupplierPhone(id, value) {
+    const s = getSupplier(id);
+    if (!s) return;
+    s.phone = value;
+    try {
+        await apiFetch('suppliers/' + id, 'PUT', { phone: value });
+    } catch (e) {}
+}
+async function deleteSupplier(id) {
+    if (!confirm('هل تريد حذف هذا المورد وكل سجله؟ لا يمكن التراجع.')) return;
+    try {
+        await apiFetch('suppliers/' + id, 'DELETE');
+        state.suppliers = state.suppliers.filter(s => s.id !== id);
+        render();
+    } catch (e) {}
+}
+
+function lastSupplierPriceForProduct(productId) {
+    let latest = null;
+    for (const s of state.suppliers) {
+        for (const inv of s.invoices) {
+            for (const it of(inv.items || [])) {
+                if (it.productId === productId) {
+                    if (!latest || new Date(inv.date) > new Date(latest.date)) latest = { date: inv.date, price: it.unitPrice };
+                }
+            }
+        }
+    }
+    return latest ? latest.price : null;
+}
+function onSupplierDraftProductChange() {
+    const productId = document.getElementById('supplierDraftProduct').value;
+    const priceEl = document.getElementById('supplierDraftPrice');
+    if (!productId || !priceEl) return;
+    const last = lastSupplierPriceForProduct(productId);
+    priceEl.value = last ? toArabicDigits(last) : '';
+}
+function addSupplierDraftItem() {
+    const productId = document.getElementById('supplierDraftProduct').value;
+    const qty = parseArNum(document.getElementById('supplierDraftQty').value) || 1;
+    const priceRaw = document.getElementById('supplierDraftPrice').value;
+    const price = parseArNum(priceRaw) || 0;
+    if (!productId) { showToast('اختار خامة'); return; }
+    if (!priceRaw || price <= 0) { showToast('اكتب سعر الخامة (السعر بيتغير كل مرة)'); return; }
+    supplierDraftItems.push({ id: newId(), productId, quantity: qty, unitPrice: price });
+    document.getElementById('supplierDraftQty').value = '';
+    document.getElementById('supplierDraftPrice').value = '';
+    renderSupplierDraft();
+}
+function removeSupplierDraftItem(id) {
+    supplierDraftItems = supplierDraftItems.filter(d => d.id !== id);
+    renderSupplierDraft();
+}
+async function saveSupplierDraftInvoice() {
+    if (!supplierDraftItems.length) { showToast('ضيف خامة الأول'); return; }
+    const supplier = getSupplier(currentSupplierId);
+    if (!supplier) return;
+    const dateEl = document.getElementById('supplierInvoiceDate');
+    const date = dateEl ? dateEl.value : todayStr();
+    try {
+        const invItems = supplierDraftItems.map(d => ({ productId: d.productId, quantity: d.quantity, unitPrice: d.unitPrice }));
+        const json = await apiFetch('suppliers/' + supplier.id + '/invoices', 'POST', { items: invItems, date });
+        supplier.invoices.push(json.invoice);
+        supplierDraftItems = [];
+        // فاتورة التوريد بتزوّد الوارد في مخزن الخامات؛ لو الشاشة ده مفتوحة حاليًا حدّثها
+        if (view === 'raw') await loadInventory();
+        supplierHistoryAnchor = addDaysStr(todayStr(), -3);
+        renderSupplierView();
+        showToast('اتحفظت فاتورة التوريد وزادت الوارد في مخزن الخامات');
+    } catch (e) {}
+}
+async function addSupplierPayment() {
+    const amount = parseArNum(document.getElementById('supplierPayAmount').value) || 0;
+    const note = document.getElementById('supplierPayNote').value;
+    const source = document.getElementById('supplierPaySource').value;
+    if (amount <= 0) { showToast('اكتب مبلغ صحيح'); return; }
+    const supplier = getSupplier(currentSupplierId);
+    if (!supplier) return;
+    try {
+        const json = await apiFetch('suppliers/' + supplier.id + '/payments', 'POST', { amount, note, source });
+        const payment = json.payment;
+        if (payment.till) till.push(payment.till);
+        delete payment.till;
+        supplier.payments.push(payment);
+        document.getElementById('supplierPayAmount').value = '';
+        document.getElementById('supplierPayNote').value = '';
+        supplierHistoryAnchor = addDaysStr(todayStr(), -3);
+        renderSupplierView();
+        showToast('اتسجلت الدفعة وسُجلت مصروف في الخزنة');
+    } catch (e) {}
+}
+async function deleteSupplierInvoice(id) {
+    const supplier = getSupplier(currentSupplierId);
+    if (!supplier) return;
+    try {
+        await apiFetch('supplier-invoices/' + id, 'DELETE');
+        supplier.invoices = supplier.invoices.filter(i => i.id !== id);
+        if (view === 'raw') await loadInventory();
+        renderSupplierView();
+    } catch (e) {}
+}
+async function deleteSupplierPayment(id) {
+    const supplier = getSupplier(currentSupplierId);
+    if (!supplier) return;
+    try {
+        await apiFetch('supplier-payments/' + id, 'DELETE');
+        supplier.payments = supplier.payments.filter(p => p.id !== id);
+        till = till.filter(t => !(t.refType === 'supplier_payment' && t.refId === id));
+        renderSupplierView();
+    } catch (e) {}
+}
+
+function renderSuppliersHome() {
+    const area = document.getElementById('mainArea');
+    const totalOwed = state.suppliers.reduce((s, sp) => s + supplierBalance(sp), 0);
+    area.innerHTML = `
+    <div class="header">
+      <div>
+        <h1>الموردين</h1>
+        <div class="subtitle">حساب كل مورد لوحده، مع سجل كامل لكل فاتورة توريد بتزوّد مخزن الخامات تلقائيًا</div>
+      </div>
+    </div>
+    <div class="card total-card">
+      <div class="label">إجمالي المستحق لكل الموردين</div>
+      <div class="val ${totalOwed>0?'neg':'pos'}">${fmt(totalOwed)} ج</div>
+      <div class="sub">${toArabicDigits(state.suppliers.length)} عدد الموردين</div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h3>الموردين</h3>
+        <div class="form-group">
+          <input type="text" id="newSupplierName" placeholder="اسم المورد الجديد..." class="tbl-input">
+          <input type="text" id="newSupplierPhone" placeholder="رقم الهاتف (اختياري)" class="tbl-input" style="margin-top:8px;">
+          <button class="btn btn-cheese btn-sm" style="margin-top:8px;" onclick="addSupplier()">+ إضافة مورد</button>
+        </div>
+        <div id="suppliersList">
+          ${!state.suppliers.length ? `<div class="empty">لسه مفيش موردين. ضيف مورد جديد.</div>` : state.suppliers.slice().sort((a,b)=>a.name.localeCompare(b.name)).map(s=>{
+            const bal = supplierBalance(s);
+            return `
+              <div class="client-card" onclick="openSupplier('${s.id}')">
+                <div class="client-info"><div class="client-name">${esc(s.name)}</div>${s.phone?`<div style="font-size:12px;color:var(--ink-soft);">📞 ${esc(s.phone)}</div>`:''}</div>
+                <div class="client-balance ${bal>0?'neg':'pos'}">${fmt(bal)} ج مستحق</div>
+              </div>
+            `;
+          }).join('')}
+        </div>
+      </div>
+    </div>
+  `;
+}
+
+function renderSupplierView() {
+    const supplier = getSupplier(currentSupplierId);
+    if (!supplier) return openSuppliers();
+    const area = document.getElementById('mainArea');
+    const bal = supplierBalance(supplier);
+    const invTotal = supplier.invoices.reduce((s,i)=>s+i.total,0);
+    const payTotal = supplier.payments.reduce((s,p)=>s+p.amount,0);
+    area.innerHTML = `
+    <div class="header">
+      <div style="display:flex;align-items:center;gap:15px;">
+        <button class="btn btn-ghost btn-sm" onclick="openSuppliers()">→ كل الموردين</button>
+      </div>
+    </div>
+    <div style="display:flex;align-items:center;gap:15px;margin-bottom:8px;">
+      <input type="text" class="h1-input" value="${esc(supplier.name)}" onchange="renameSupplier('${supplier.id}',this.value)">
+      <button class="btn btn-ghost btn-sm" style="color:#e53e3e;" onclick="deleteSupplier('${supplier.id}')">حذف المورد</button>
+    </div>
+    <div style="display:flex;align-items:center;gap:8px;margin-bottom:15px;">
+      <span class="mini-label" style="margin:0;">📞</span>
+      <input type="text" class="tbl-input" style="max-width:220px;" placeholder="رقم الهاتف" value="${esc(supplier.phone||'')}" onchange="updateSupplierPhone('${supplier.id}',this.value)">
+    </div>
+    <div class="card balance-card">
+      <div class="label">مستحق للمورد</div>
+      <div class="val ${bal>0?'neg':'pos'}">${fmt(bal)} ج</div>
+      <div class="balance-stats">
+        <div class="stat-mini"><span class="stat-val">${fmt(invTotal)}</span><span class="stat-label">إجمالي فواتير التوريد</span></div>
+        <div class="stat-mini"><span class="stat-val">${fmt(payTotal)}</span><span class="stat-label">إجمالي المسدد</span></div>
+      </div>
+    </div>
+    <div class="grid">
+      <div class="card">
+        <h3>فاتورة توريد جديدة</h3>
+        <div class="form-group">
+          <label class="mini-label">تاريخ التوريد</label>
+          <input type="date" id="supplierInvoiceDate" class="tbl-input" value="${todayStr()}">
+          <label class="mini-label">الخامة</label>
+          <select id="supplierDraftProduct" class="tbl-input" onchange="onSupplierDraftProductChange()">
+            <option value="">اختر خامة</option>
+            ${rawProducts().map(p=>`<option value="${p.id}">${esc(p.name)}</option>`).join('')}
+          </select>
+          <div style="display:flex; gap:8px; margin-top:8px;">
+            <div style="flex:1;">
+              <label class="mini-label">الكمية</label>
+              <input type="text" inputmode="decimal" dir="ltr" id="supplierDraftQty" placeholder="الكمية" class="tbl-input num-input">
+            </div>
+            <div style="flex:1;">
+              <label class="mini-label">السعر</label>
+              <input type="text" inputmode="decimal" dir="ltr" id="supplierDraftPrice" placeholder="السعر" class="tbl-input num-input">
+            </div>
+          </div>
+          <button class="btn btn-cheese btn-sm" style="margin-top:8px;width:100%;" onclick="addSupplierDraftItem()">+ إضافة لفاتورة التوريد</button>
+        </div>
+        <div id="supplierDraftList"></div>
+      </div>
+      <div class="card">
+        <h3>تسجيل دفعة للمورد (خصم من المستحق)</h3>
+        <div class="form-group">
+          <label class="mini-label">المبلغ</label>
+          <input type="text" inputmode="decimal" dir="ltr" id="supplierPayAmount" placeholder="المبلغ" class="tbl-input num-input">
+          <label class="mini-label">طريقة الدفع</label>
+          <select id="supplierPaySource" class="tbl-input">
+            <option value="cash">نقدي</option>
+            <option value="wallet">محفظة</option>
+          </select>
+          <label class="mini-label">ملاحظة</label>
+          <input type="text" id="supplierPayNote" placeholder="اختياري" class="tbl-input">
+          <button class="btn btn-cheese" style="margin-top:8px;width:100%;" onclick="addSupplierPayment()">تسجيل الدفعة</button>
+        </div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:20px;">
+      <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:15px; flex-wrap:wrap; gap:10px;">
+        <h3 style="margin:0;">سجل المورد</h3>
+        <div style="display:flex; gap:8px; align-items:center;">
+          <input type="date" class="tbl-input" style="width:auto;" value="${supplierHistoryAnchor}" onchange="changeSupplierHistoryAnchor(this.value)">
+          <button class="btn btn-ghost btn-sm" onclick="printSupplierSummary()">🖨️ طباعة الملخص</button>
+        </div>
+      </div>
+      <div id="supplierHistoryArea"></div>
+    </div>
+  `;
+    renderSupplierDraft();
+    renderSupplierHistory();
+}
+
+function renderSupplierDraft() {
+    const area = document.getElementById('supplierDraftList'); if (!area) return;
+    if (!supplierDraftItems.length) { area.innerHTML = ''; return; }
+    let total = 0;
+    const rows = supplierDraftItems.map(d => {
+        const p = productById(d.productId);
+        const sub = (d.unitPrice||0) * d.quantity; total += sub;
+        return `<tr><td>${p?esc(p.name):'—'}</td><td>${toArabicDigits(d.quantity)}</td><td>${fmt(d.unitPrice)} ج</td><td>${fmt(sub)} ج</td>
+      <td><button class="del-btn" onclick="removeSupplierDraftItem('${d.id}')">✕</button></td></tr>`;
+    }).join('');
+    area.innerHTML = `
+    <table><thead><tr><th>الخامة</th><th>الكمية</th><th>السعر</th><th>الإجمالي</th><th></th></tr></thead><tbody>${rows}</tbody></table>
+    <div class="row-actions">
+      <div style="font-weight:700;">الإجمالي: ${fmt(total)} ج</div>
+      <button class="btn btn-cheese btn-sm" onclick="saveSupplierDraftInvoice()">حفظ فاتورة التوريد</button>
+    </div>`;
+}
+
+function changeSupplierHistoryAnchor(v) { supplierHistoryAnchor = v; renderSupplierHistory(); }
+
+function renderSupplierHistory() {
+    const area = document.getElementById('supplierHistoryArea'); if (!area) return;
+    const supplier = getSupplier(currentSupplierId); if (!supplier) return;
+    const days = windowDates(supplierHistoryAnchor, 4);
+    const events = [
+        ...supplier.invoices.map(i=>({date:i.date, kind:'invoice', ref:i})),
+        ...supplier.payments.map(p=>({date:p.date, kind:'payment', ref:p})),
+    ].filter(e=> days.includes(localDateStr(new Date(e.date))))
+     .sort((a,b)=> new Date(b.date)-new Date(a.date));
+    if (!events.length) { area.innerHTML = `<div class="empty">مفيش فواتير توريد أو دفعات من ${toArabicDigits(days[0])} لحد ${toArabicDigits(days[days.length-1])}</div>`; return; }
+    area.innerHTML = events.map(e=>{
+        const dt = new Date(e.date);
+        const dateStr = toArabicDigits(dt.toLocaleDateString('ar-EG')) + ' ' + toArabicDigits(dt.toLocaleTimeString('ar-EG',{hour:'2-digit',minute:'2-digit'}));
+        if (e.kind === 'invoice') {
+            return `<div class="invoice-card">
+        <div class="invoice-head"><span class="tag item">فاتورة توريد</span><span class="dt">${dateStr}</span></div>
+        <table>${e.ref.items.map(it=>`<tr><td>${esc(it.productName)}</td><td>×${toArabicDigits(it.quantity)}</td><td>${fmt(it.unitPrice)} ج</td><td>${fmt(it.subtotal)} ج</td></tr>`).join('')}</table>
+        <div class="invoice-head" style="margin-top:6px;margin-bottom:0;">
+          <span class="invoice-total">الإجمالي: ${fmt(e.ref.total)} ج</span>
+          <div style="display:flex;gap:8px;">
+            <button class="btn btn-ghost btn-sm" style="padding:4px 10px;" onclick="printSupplierInvoice('${e.ref.id}')">🖨️ طباعة</button>
+            <button class="del-btn" onclick="deleteSupplierInvoice('${e.ref.id}')">حذف ✕</button>
+          </div>
+        </div>
+      </div>`;
+        } else {
+            return `<div class="payment-line">
+        <div><span class="tag payment">دفعة</span> <span style="margin-right:8px;color:var(--ink-soft);font-size:12px;">${dateStr}</span>
+          ${e.ref.note?`<div style="font-size:12.5px;color:var(--ink-soft);margin-top:4px;">${esc(e.ref.note)}</div>`:''}</div>
+        <div style="display:flex;align-items:center;gap:10px;">
+          <span class="amt-minus">- ${fmt(e.ref.amount)} ج</span>
+          <button class="del-btn" onclick="deleteSupplierPayment('${e.ref.id}')">✕</button>
+        </div>
+      </div>`;
+        }
+    }).join('');
+}
+
+function printSupplierInvoice(invoiceId) {
+    const supplier = getSupplier(currentSupplierId); if (!supplier) return;
+    const inv = supplier.invoices.find(i=>i.id===invoiceId); if (!inv) { showToast('الفاتورة مش موجودة'); return; }
+    const dt = new Date(inv.date);
+    const dateStr = toArabicDigits(dt.toLocaleDateString('ar-EG')) + ' ' + toArabicDigits(dt.toLocaleTimeString('ar-EG',{hour:'2-digit',minute:'2-digit'}));
+    const bal = supplierBalance(supplier);
+    const rows = (inv.items||[]).map(it=>`
+    <tr>
+      <td>${esc(it.productName)}<br><span style="color:#444;">×${toArabicDigits(it.quantity)} @ ${fmt(it.unitPrice)}</span></td>
+      <td>${fmt(it.subtotal)}</td>
+    </tr>
+  `).join('');
+    document.getElementById('printArea').innerHTML = `
+    <div class="receipt">
+      <h2>دفتر حساب الجبنة</h2>
+      <div class="r-sub">فاتورة توريد من: ${esc(supplier.name)}${supplier.phone?(' — '+esc(supplier.phone)):''}</div>
+      <div class="r-sub">${dateStr}</div>
+      <hr>
+      <table>
+        <thead><tr><th>الخامة</th><th>الإجمالي</th></tr></thead>
+        <tbody>${rows}</tbody>
+      </table>
+      <hr>
+      <div class="r-total"><span>إجمالي الفاتورة</span><span>${fmt(inv.total)} ج</span></div>
+      <div class="r-total"><span>المستحق للمورد حاليًا</span><span>${fmt(bal)} ج</span></div>
+      <div class="r-foot">دفتر حساب الجبنة 🧀</div>
+    </div>
+  `;
+    setTimeout(()=> window.print(), 50);
+}
+
+function printSupplierSummary() {
+    const supplier = getSupplier(currentSupplierId); if (!supplier) return;
+    const days = windowDates(supplierHistoryAnchor, 4);
+    const events = [
+        ...supplier.invoices.map(i=>({date:i.date, kind:'invoice', ref:i})),
+        ...supplier.payments.map(p=>({date:p.date, kind:'payment', ref:p})),
+    ].filter(e=> days.includes(localDateStr(new Date(e.date))))
+     .sort((a,b)=> new Date(a.date)-new Date(b.date));
+    if (!events.length) { showToast('مفيش عمليات في الفترة دي عشان تتطبع'); return; }
+
+    const bal = supplierBalance(supplier);
+    const rangeStr = days.length>1 ? `${toArabicDigits(days[0])} → ${toArabicDigits(days[days.length-1])}` : toArabicDigits(days[0]);
+
+    const rowsHtml = events.map(e=>{
+        const dt = new Date(e.date);
+        const timeStr = toArabicDigits(dt.toLocaleDateString('ar-EG')) + ' ' + toArabicDigits(dt.toLocaleTimeString('ar-EG',{hour:'2-digit',minute:'2-digit'}));
+        if (e.kind === 'invoice') {
+            const itemsLine = (e.ref.items||[]).map(it=>`${esc(it.productName)} ×${toArabicDigits(it.quantity)}`).join('، ');
+            return `<tr>
+        <td>فاتورة توريد — ${timeStr}<br><span style="color:#444;">${itemsLine}</span></td>
+        <td>${fmt(e.ref.total)}</td>
+      </tr>`;
+        } else {
+            return `<tr>
+        <td>دفعة — ${timeStr}${e.ref.note?('<br><span style="color:#444;">'+esc(e.ref.note)+'</span>'):''}</td>
+        <td>-${fmt(e.ref.amount)}</td>
+      </tr>`;
+        }
+    }).join('');
+
+    document.getElementById('printArea').innerHTML = `
+    <div class="receipt">
+      <h2>دفتر حساب الجبنة</h2>
+      <div class="r-sub">ملخص حساب مورد: ${esc(supplier.name)}${supplier.phone?(' — '+esc(supplier.phone)):''}</div>
+      <div class="r-sub">الفترة: ${rangeStr}</div>
+      <hr>
+      <table>
+        <thead><tr><th>العملية</th><th>القيمة</th></tr></thead>
+        <tbody>${rowsHtml}</tbody>
+      </table>
+      <hr>
+      <div class="r-total"><span>المستحق للمورد حاليًا</span><span>${fmt(bal)} ج</span></div>
+      <div class="r-foot">دفتر حساب الجبنة 🧀</div>
+    </div>
+  `;
+    setTimeout(()=> window.print(), 50);
 }
 
 /* ---------- التصنيع (production batches) ---------- */
@@ -1290,6 +1712,7 @@ function render() {
     app.innerHTML = `
     <div class="sidebar">
         <div class="nav-item ${view==='home'?'active':''}" onclick="goHome()">🏠 الحسابات</div>
+        <div class="nav-item ${view==='suppliers'||view==='supplier'?'active':''}" onclick="openSuppliers()">📦 الموردين</div>
         <div class="nav-item ${view==='inventory'?'active':''}" onclick="openInventory()">🧊 غرفة التبريد</div>
         <div class="nav-item ${view==='raw'?'active':''}" onclick="openRawStore()">🧂 مخزن الخامات</div>
         <div class="nav-item ${view==='production'?'active':''}" onclick="openProduction()">🏭 التصنيع</div>
@@ -1303,6 +1726,8 @@ function render() {
 
     if (view === 'home') renderHome();
     else if (view === 'client') renderClientView();
+    else if (view === 'suppliers') renderSuppliersHome();
+    else if (view === 'supplier') renderSupplierView();
     else if (view === 'inventory') renderInventory();
     else if (view === 'raw') renderRawStore();
     else if (view === 'products') renderProductsManager(productsManagerWarehouse);
